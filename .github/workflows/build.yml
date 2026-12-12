@@ -9,7 +9,7 @@ on:
       component:
         description: The component to build
         type: choice
-        options: [dxc]
+        options: [dxc, tint]
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.component }}
@@ -60,11 +60,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Ninja
+      # Dawn needs GCC 12 or later. Ubuntu 22.04's default is GCC 11, and its
+      # runner image also has GCC 12.
+      - name: Install Build Tools
         shell: bash
         run: |
-          command -v ninja && exit 0
-          if [ "$RUNNER_OS" = macOS ]; then brew install ninja; else sudo apt-get install -y ninja-build; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            command -v ninja || brew install ninja
+          else
+            command -v ninja || sudo apt-get install -y ninja-build
+            echo "CC=gcc-12" >> "$GITHUB_ENV"
+            echo "CXX=g++-12" >> "$GITHUB_ENV"
+          fi
 
       - name: Build
         shell: bash
