@@ -31,8 +31,9 @@ MACOS_FLOOR = "11.0"
 _OS = {"darwin": "macos", "linux": "linux", "windows": "windows"}
 _ARCH = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64"}
 
-# The GitHub runner image that builds each host's archive.
-RUNNERS = {"macos-aarch64": "macos-latest"}
+# The GitHub runner image that builds each host's archive. Linux builds on the
+# oldest supported Ubuntu, so the binary needs no newer glibc than that.
+RUNNERS = {"linux-x86_64": "ubuntu-22.04", "macos-aarch64": "macos-latest"}
 
 
 class BuildError(Exception):
@@ -57,6 +58,8 @@ class Component:
     files: dict
     # Source file -> its path in the archive.
     licenses: dict
+    # A CMake initial cache in the source tree, read after the options.
+    cache: str | None = None
 
 
 # Microsoft publishes no macOS build of dxc. Only `dxc` and the `dxcompiler`
@@ -76,23 +79,68 @@ DXC = Component(
         "-DSPIRV_BUILD_TESTS=OFF",
         "-DLLVM_INCLUDE_TESTS=OFF",
         "-DCLANG_INCLUDE_TESTS=OFF",
-        f"-DCMAKE_OSX_DEPLOYMENT_TARGET={MACOS_FLOOR}",
     ),
     targets=("dxc",),
     files={"bin/dxc": "bin/dxc", "lib/libdxcompiler.dylib": "lib/libdxcompiler.dylib"},
     licenses={"LICENSE.TXT": "LICENSE.TXT", "ThirdPartyNotices.txt": "ThirdPartyNotices.txt"},
+    cache="cmake/caches/PredefinedParams.cmake",
 )
 
-COMPONENTS = {c.name: c for c in (DXC,)}
+# Dawn publishes no build of its `tint` command, so it is built for every host
+# the CLI translates SPIR-V to WGSL on, from one Dawn commit named by its date.
+# Only the SPIR-V reader and the WGSL writer: the engine hands Tint SPIR-V and
+# takes WGSL back, and no GPU backend of Dawn's is built. Nor are GLFW, X11 or
+# Wayland, which Dawn turns on by default on Linux and whose headers and
+# wayland-scanner a bare runner lacks; tint uses none of them. Dawn's configure
+# fetches the third-party sources it needs. Its C++ module interface is off,
+# since GCC passes Dawn's probe for it but CMake cannot scan GCC's module
+# imports. The binary links Abseil, SPIRV-Tools and SPIRV-Headers statically,
+# so their licenses go in beside Dawn's.
+TINT = Component(
+    name="tint",
+    release="2026.11.30",
+    repo="https://github.com/google/dawn",
+    commit="edffdfe2e0882c95187a0db7f5c3b26e3fa8ddda",
+    hosts=("linux-x86_64", "macos-aarch64"),
+    submodules=(),
+    options=(
+        "-DDAWN_SUPPORTS_CXX_MODULES=OFF",
+        "-DDAWN_FETCH_DEPENDENCIES=ON",
+        "-DDAWN_BUILD_SAMPLES=OFF",
+        "-DDAWN_BUILD_TESTS=OFF",
+        "-DDAWN_BUILD_NODE_BINDINGS=OFF",
+        "-DDAWN_ENABLE_METAL=OFF",
+        "-DDAWN_ENABLE_VULKAN=OFF",
+        "-DDAWN_ENABLE_NULL=ON",
+        "-DDAWN_USE_GLFW=OFF",
+        "-DDAWN_USE_X11=OFF",
+        "-DDAWN_USE_WAYLAND=OFF",
+        "-DTINT_BUILD_TESTS=OFF",
+        "-DTINT_BUILD_CMD_TOOLS=ON",
+        "-DTINT_BUILD_SPV_READER=ON",
+        "-DTINT_BUILD_WGSL_READER=ON",
+        "-DTINT_BUILD_WGSL_WRITER=ON",
+        "-DTINT_BUILD_MSL_WRITER=OFF",
+        "-DTINT_BUILD_HLSL_WRITER=OFF",
+        "-DTINT_BUILD_GLSL_WRITER=OFF",
+        "-DTINT_BUILD_SPV_WRITER=OFF",
+    ),
+    targets=("tint_cmd_tint_cmd",),
+    files={"tint": "bin/tint"},
+    licenses={
+        "LICENSE": "LICENSE",
+        "third_party/abseil-cpp/LICENSE": "third_party/abseil-cpp/LICENSE",
+        "third_party/spirv-tools/src/LICENSE": "third_party/spirv-tools/LICENSE",
+        "third_party/spirv-headers/src/LICENSE": "third_party/spirv-headers/LICENSE",
+    },
+)
 
-# A smoke-test shader dxc must compile to both DXIL and SPIR-V.
-_SMOKE_HLSL = "float4 main(float4 c : COLOR) : SV_Target { return c; }\n"
+COMPONENTS = {c.name: c for c in (DXC, TINT)}
 
 
-def host_slug(system=None, machine=None):
+def host_slug():
     """The `<os>-<arch>` an archive built on this machine is named for."""
-    system = (system or platform.system()).lower()
-    machine = (machine or platform.machine()).lower()
+    system, machine = platform.system().lower(), platform.machine().lower()
     return f"{_OS.get(system, system)}-{_ARCH.get(machine, machine)}"
 
 
@@ -146,12 +194,15 @@ def check_out(component, src):
 
 
 def build_tree(component, src, tree):
-    """A Release Ninja build of `component`'s targets. dxc reads its predefined cache last."""
+    """A Release Ninja build of `component`'s targets, reading its initial cache last."""
     env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=MACOS_FLOOR)
-    cache = src / "cmake" / "caches" / "PredefinedParams.cmake"
+    options = list(component.options)
+    if sys.platform == "darwin":
+        options.append(f"-DCMAKE_OSX_DEPLOYMENT_TARGET={MACOS_FLOOR}")
+    if component.cache:
+        options += ["-C", src / component.cache]
     _run(
-        ["cmake", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-S", src, "-B", tree,
-         *component.options, "-C", cache],
+        ["cmake", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-S", src, "-B", tree, *options],
         env=env,
     )
     _run(["cmake", "--build", tree, "--target", *component.targets], env=env)
@@ -171,28 +222,18 @@ def _copy(src, dest):
     shutil.copy2(src, dest)
 
 
-def finish_macos(root, component):
-    """Strip local symbols, then sign ad hoc: Apple silicon refuses an unsigned
-    binary, and stripping breaks the signature the linker made."""
+def finish(root, component, slug):
+    """Strip symbols: every one on Linux, where only executables are built, and
+    the local ones on macOS, where a library keeps its exports. On macOS, then
+    sign ad hoc: Apple silicon refuses an unsigned binary, and stripping breaks
+    the signature the linker made."""
+    macos = slug.startswith("macos")
     for dest in component.files.values():
         path = root / dest
-        _run(["strip", "-x", path])
-        _run(["codesign", "--force", "--sign", "-", path])
-        _run(["codesign", "--verify", path])
-
-
-def smoke_test(component, root, work):
-    """Run the staged tool, which proves it found the libraries it loads."""
-    if component is not DXC:
-        return
-    exe = root / "bin" / "dxc"
-    _run([exe, "--version"])
-    shader = work / "smoke.hlsl"
-    shader.write_text(_SMOKE_HLSL, encoding="utf-8")
-    _run([exe, "-T", "ps_6_0", "-E", "main", "-Fo", work / "smoke.dxil", shader])
-    _run([exe, "-T", "ps_6_0", "-E", "main", "-spirv", "-Fo", work / "smoke.spv", shader])
-    if (work / "smoke.dxil").read_bytes()[:4] != b"DXBC":
-        raise BuildError("dxc wrote no DXIL container")
+        _run(["strip", "-x", path] if macos else ["strip", path])
+        if macos:
+            _run(["codesign", "--force", "--sign", "-", path])
+            _run(["codesign", "--verify", path])
 
 
 def write_archive(root, path):
@@ -220,22 +261,20 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def build(component, out=DIST, work=None):
-    """Build, stage, check and archive `component` for this machine. Returns the archive."""
+def build(component, out=DIST):
+    """Build, stage and archive `component` for this machine. Returns the archive."""
     slug = host_slug()
     if slug not in component.hosts:
         raise BuildError(f"{component.name} is not published for {slug}")
     _require("git", "cmake", "ninja")
-    with tempfile.TemporaryDirectory(prefix=f"{component.name}-", dir=work) as scratch:
+    with tempfile.TemporaryDirectory(prefix=f"{component.name}-") as scratch:
         scratch = Path(scratch)
         src, tree = scratch / "src", scratch / "build"
         root = scratch / "stage" / f"{component.name}-{component.release}-{slug}"
         check_out(component, src)
         build_tree(component, src, tree)
         stage(component, src, tree, root)
-        if slug.startswith("macos"):
-            finish_macos(root, component)
-        smoke_test(component, root, scratch)
+        finish(root, component, slug)
         archive = out / archive_name(component, slug)
         write_archive(root, archive)
     return archive

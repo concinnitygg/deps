@@ -6,6 +6,7 @@ from a pinned source commit and released here for `concinnity vendor` to downloa
 | Component | Release | Hosts | Source |
 | --------- | ------- | ----- | ------ |
 | `dxc` | 1.9.2607 | macos-aarch64 | [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) `0d3ee6b5` |
+| `tint` | 2026.11.30 | linux-x86_64, macos-aarch64 | [Dawn](https://github.com/google/dawn) `edffdfe2` |
 
 Each component version is its own release, tagged `<name>-<release>`, holding
 one `<name>-<release>-<os>-<arch>.tar.xz` per host and a `SHA256SUMS.txt`. The
@@ -38,4 +39,4 @@ archives are pinned.
 ## Licenses
 
 The build scripts here are under the MIT license in `LICENSE`. Each archive
-carries its upstream's license and notice files at its root.
+carries its upstream's license and notice files under its top-level directory.
