@@ -1,0 +1,111 @@
+name: Build
+
+# Builds one pinned component on every host it is published for and releases
+# the archives under `<name>-<release>`. A release that already exists is never
+# touched: a pinned sha256 in the CLI must keep naming the same bytes.
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: The component to build
+        type: choice
+        options: [dxc]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.component }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENT: ${{ inputs.component }}
+        run: |
+          tag=$(python3 build.py --tag "$COMPONENT")
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::$tag is already released; bump the component's release to build again"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(python3 build.py --hosts "$COMPONENT")" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.slug }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ninja
+        shell: bash
+        run: |
+          command -v ninja && exit 0
+          if [ "$RUNNER_OS" = macOS ]; then brew install ninja; else sudo apt-get install -y ninja-build; fi
+
+      - name: Build
+        shell: bash
+        run: python build.py "${{ inputs.component }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.slug }}
+          path: dist/*.tar.xz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download Archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          sha256sum *.tar.xz > SHA256SUMS.txt
+          {
+            echo "Built from source by \`build.py\` at ${GITHUB_SHA}."
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --latest=false \
+            --notes-file notes.md *.tar.xz SHA256SUMS.txt
